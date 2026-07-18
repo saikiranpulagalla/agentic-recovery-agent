@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentic-recovery-agent"
+version = "2.1.0"
+description = "Deterministic API service for failure triage, retry safety, and recovery planning"
+authors = [{name = "Pulagalla Sai Kiran"}]
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.110,<1.0",
+    "pydantic>=2.6,<3.0",
+    "uvicorn[standard]>=0.27,<1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "httpx>=0.26,<1.0",
+    "pytest>=7.4,<9.0",
+]
+observability = [
+    "opentelemetry-instrumentation-fastapi>=0.46b0",
+]
+
+[project.scripts]
+agentic-recovery-agent = "dlq_triage.app:main"
+dlq-triage-agent = "dlq_triage.app:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = ["dlq_triage"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
