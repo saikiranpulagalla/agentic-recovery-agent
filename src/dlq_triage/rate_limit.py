@@ -22,6 +22,8 @@ class RateLimiter:
             return True, 0, 0, 0
         if cost < 1:
             raise ValueError("Rate-limit cost must be at least one.")
+        if cost > self.limit_per_minute:
+            return False, 60, self.limit_per_minute, 0
 
         now = time.monotonic()
         window_start = now - 60.0
@@ -44,8 +46,12 @@ class RateLimiter:
 
             remaining = max(0, self.limit_per_minute - len(bucket))
             if remaining < cost:
-                retry_after = (
-                    max(1, math.ceil(60.0 - (now - bucket[0]))) if bucket else 60
+                events_to_expire = cost - remaining
+                retry_after = max(
+                    1,
+                    math.ceil(
+                        60.0 - (now - bucket[events_to_expire - 1])
+                    ),
                 )
                 return False, retry_after, self.limit_per_minute, 0
 

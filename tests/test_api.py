@@ -1,12 +1,83 @@
-from fastapi.testclient import TestClient
+from collections import deque
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from fastapi import HTTPException
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 import dlq_triage.app as app_module
 from dlq_triage.app import app
+from dlq_triage.dependencies import DependencyRegistry, StaleDependencyHealthError
+from dlq_triage.models import DependencyHealth
 from dlq_triage.rate_limit import RateLimiter
 
 
 client = TestClient(app)
+
+
+def test_local_mode_rejects_non_loopback_clients(monkeypatch):
+    monkeypatch.setattr(
+        app_module,
+        "settings",
+        replace(
+            app_module.settings,
+            api_key=None,
+            control_plane_api_key=None,
+            trusted_proxy_cidrs=(),
+        ),
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/metrics",
+            "raw_path": b"/metrics",
+            "query_string": b"",
+            "headers": [],
+            "client": ("203.0.113.10", 12345),
+            "scheme": "http",
+            "server": ("127.0.0.1", 8000),
+        }
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        app_module.authorize_api_request(request)
+
+    assert exc_info.value.status_code == 401
+
+
+def test_loopback_bypass_must_be_enabled_explicitly(monkeypatch):
+    monkeypatch.setattr(
+        app_module,
+        "settings",
+        replace(
+            app_module.settings,
+            api_key=None,
+            control_plane_api_key=None,
+            allow_unauthenticated_local=False,
+        ),
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/metrics",
+            "raw_path": b"/metrics",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "scheme": "http",
+            "server": ("127.0.0.1", 8000),
+        }
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        app_module.authorize_api_request(request)
+
+    assert exc_info.value.status_code == 401
 
 
 def test_health_endpoint():
@@ -125,6 +196,36 @@ def test_validation_errors_do_not_echo_raw_input():
     assert "input" not in response.json()["errors"][0]
 
 
+def test_unmatched_and_method_errors_use_problem_json():
+    missing = client.get("/v1/does-not-exist")
+    method = client.get("/v1/triage")
+
+    assert missing.status_code == 404
+    assert missing.headers["content-type"].startswith("application/problem+json")
+    assert method.status_code == 405
+    assert method.headers["content-type"].startswith("application/problem+json")
+
+
+def test_protected_routes_stay_protected_when_mounted(monkeypatch):
+    monkeypatch.setattr(
+        app_module,
+        "settings",
+        replace(
+            app_module.settings,
+            api_key="api-secret",
+            control_plane_api_key="control-secret",
+        ),
+    )
+    wrapper = FastAPI()
+    wrapper.mount("/agent", app_module.create_app())
+
+    response = TestClient(wrapper).post(
+        "/agent/v1/triage", json={"error_message": "HTTP 503"}
+    )
+
+    assert response.status_code == 401
+
+
 def test_openapi_includes_api_key_security_scheme():
     response = client.get("/openapi.json")
 
@@ -154,6 +255,18 @@ def test_rate_limiter_rejects_a_cost_larger_than_the_empty_bucket_limit():
 
     assert allowed is False
     assert retry_after == 60
+    assert remaining == 0
+
+
+def test_rate_limiter_waits_for_enough_events_to_expire(monkeypatch):
+    limiter = RateLimiter(limit_per_minute=5)
+    limiter._events["client-a"] = deque([50.0, 55.0, 58.0, 59.0])
+    monkeypatch.setattr("dlq_triage.rate_limit.time.monotonic", lambda: 100.0)
+
+    allowed, retry_after, _, remaining = limiter.check("client-a", cost=5)
+
+    assert allowed is False
+    assert retry_after == 19
     assert remaining == 0
 
 
@@ -243,6 +356,37 @@ def test_dependency_registry_blocks_recover_retry():
     assert delete_response.json() == {"deleted": True}
 
 
+def test_successful_trace_steps_do_not_import_dependency_outage_state():
+    put_response = client.put(
+        "/v1/dependencies/already_succeeded",
+        json={
+            "name": "already_succeeded",
+            "status": "unhealthy",
+            "circuit_state": "open",
+        },
+    )
+    recover_response = client.post(
+        "/v1/recover",
+        json={
+            "tool_name": "current_step",
+            "error_message": "HTTP 503",
+            "tool_trace": [
+                {
+                    "call_id": "done",
+                    "tool": "already_succeeded",
+                    "status": "success",
+                }
+            ],
+        },
+    )
+
+    assert put_response.status_code == 200
+    assert recover_response.status_code == 200
+    assert recover_response.json()["decision"] == "RETRY"
+
+    client.delete("/v1/dependencies/already_succeeded")
+
+
 def test_inline_dependency_health_cannot_override_registry():
     put_response = client.put(
         "/v1/dependencies/inventory_api",
@@ -329,6 +473,17 @@ def test_blank_dependency_name_is_rejected():
     assert response.json()["title"] == "Invalid dependency name"
 
 
+def test_overlong_dependency_name_is_rejected_without_server_error():
+    name = "a" * 257
+    response = client.put(
+        f"/v1/dependencies/{name}",
+        json={"name": "inventory_api", "status": "healthy"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["title"] == "Invalid dependency name"
+
+
 def test_naive_dependency_expiry_is_normalized():
     put_response = client.put(
         "/v1/dependencies/naive_time",
@@ -344,6 +499,148 @@ def test_naive_dependency_expiry_is_normalized():
 
     assert get_response.status_code == 200
     assert get_response.json()["name"] == "naive_time"
+
+    client.delete("/v1/dependencies/naive_time")
+
+
+def test_stale_dependency_health_update_is_rejected():
+    name = "ordered_health"
+    observed_at = (datetime.now(timezone.utc) - timedelta(seconds=5)).isoformat()
+    first = client.put(
+        f"/v1/dependencies/{name}",
+        json={
+            "name": name,
+            "status": "unhealthy",
+            "circuit_state": "open",
+            "observed_at": observed_at,
+        },
+    )
+    stale = client.put(
+        f"/v1/dependencies/{name}",
+        json={
+            "name": name,
+            "status": "healthy",
+            "circuit_state": "closed",
+            "observed_at": "2000-01-01T00:00:00Z",
+        },
+    )
+
+    assert first.status_code == 200
+    assert stale.status_code == 409
+    assert stale.json()["title"] == "Stale dependency health update"
+
+    client.delete(f"/v1/dependencies/{name}")
+
+
+def test_dependency_registry_rejects_future_observations_and_invalid_ttl():
+    future = (datetime.now(timezone.utc) + timedelta(minutes=6)).isoformat()
+    too_far = client.put(
+        "/v1/dependencies/future_health",
+        json={
+            "name": "future_health",
+            "status": "healthy",
+            "observed_at": future,
+        },
+    )
+    short_expiry = (datetime.now(timezone.utc) + timedelta(seconds=10)).isoformat()
+    invalid_retry_after = client.put(
+        "/v1/dependencies/short_ttl",
+        json={
+            "name": "short_ttl",
+            "status": "unhealthy",
+            "retry_after_seconds": 60,
+            "expires_at": short_expiry,
+        },
+    )
+
+    assert too_far.status_code == 422
+    assert invalid_retry_after.status_code == 422
+
+
+def test_dependency_registry_same_observation_is_idempotent_and_isolated():
+    registry = DependencyRegistry(60, max_ttl_seconds=300, max_records=10)
+    observed_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    health = DependencyHealth(
+        name="payments",
+        status="unhealthy",
+        observed_at=observed_at,
+        metadata={"details": {"attempt": 1}},
+    )
+
+    first = registry.upsert(health)
+    repeated = registry.upsert(health)
+    repeated.metadata["details"]["attempt"] = 99
+
+    assert first.name == repeated.name
+    assert registry.get("payments").metadata["details"]["attempt"] == 1
+
+    with pytest.raises(StaleDependencyHealthError, match="conflicts"):
+        registry.upsert(
+            DependencyHealth(
+                name="payments",
+                status="healthy",
+                observed_at=observed_at,
+            )
+        )
+
+
+def test_dependency_metadata_is_bounded():
+    response = client.put(
+        "/v1/dependencies/metadata_limit",
+        json={
+            "name": "metadata_limit",
+            "status": "healthy",
+            "metadata": {"note": "x" * 16_385},
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_dependency_list_is_paginated():
+    first = client.put(
+        "/v1/dependencies/page_a",
+        json={"name": "page_a", "status": "healthy"},
+    )
+    second = client.put(
+        "/v1/dependencies/page_b",
+        json={"name": "page_b", "status": "healthy"},
+    )
+    all_items = client.get("/v1/dependencies?limit=500").json()
+    response = client.get("/v1/dependencies?limit=1&offset=1")
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert len(response.json()) == 1
+    assert response.json() == all_items[1:2]
+
+    client.delete("/v1/dependencies/page_a")
+    client.delete("/v1/dependencies/page_b")
+
+
+def test_tool_trace_rejects_unknown_fields():
+    response = client.post(
+        "/v1/recover",
+        json={
+            "error_message": "HTTP 503",
+            "tool_trace": [{"tool": "worker", "unexpected": "value"}],
+        },
+    )
+
+    assert response.status_code == 422
+
+
+def test_deep_payload_is_rejected_before_fingerprinting():
+    payload: dict[str, object] = {"value": "leaf"}
+    for _ in range(9):
+        payload = {"nested": payload}
+
+    response = client.post(
+        "/v1/recover",
+        json={"error_message": "HTTP 503", "payload": payload},
+    )
+
+    assert response.status_code == 422
 
 
 def test_missing_dependency_returns_problem_json():

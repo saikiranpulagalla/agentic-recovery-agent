@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 import json
 import math
 import re
+import secrets
 import uuid
 from typing import Any
 
@@ -32,6 +34,7 @@ from dlq_triage.models import (
     ToolCall,
     TriageRequest,
     TriageResponse,
+    validate_bounded_json,
 )
 from dlq_triage.reliability import (
     deterministic_jitter_seconds,
@@ -128,7 +131,7 @@ class DLQTriageAgent:
             request, payload_fingerprint
         )
         scheduled_retry_after, jitter_seconds, strategy = self._retry_schedule(
-            request, request_id, payload_fingerprint
+            request, payload_fingerprint
         )
         retry_after: int | None = scheduled_retry_after
         transformation = PayloadTransformation(changed=False)
@@ -166,34 +169,62 @@ class DLQTriageAgent:
         safe_to_retry = False
         action_confidence = 0.55
         side_effect_risk = self._side_effect_risk(request)
+        unknown_operation_in_deployed_mode = (
+            self.settings.deployed
+            and request.operation_type == OperationType.unknown
+        )
         side_effect_without_idempotency = (
             side_effect_risk and not request.idempotency_key
         )
         partial_side_effects = self._partial_side_effects(request)
+        ambiguous_non_idempotent_step = self._ambiguous_non_idempotent_step(request)
         compensation_candidate = self._compensation_candidate(request)
-        compensation_target = self._approved_compensation_target(compensation_candidate)
 
         if partial_side_effects:
             risk_flags.append("partial_side_effects_present")
+            reasons.append(
+                "a completed side-effecting step precedes a workflow failure"
+            )
+            next_actions.append(
+                "Reconcile the incident against durable execution records before any replay."
+            )
             policy_checks.append(
                 PolicyCheck(
                     name="partial_side_effects",
-                    status=PolicyStatus.warning,
-                    message="A previous workflow step appears to have produced side effects before failure.",
+                    status=PolicyStatus.failed,
+                    message="Completed side effects prohibit automatic workflow replay.",
                 )
             )
 
-        if compensation_candidate and compensation_target is None:
-            risk_flags.append("unapproved_compensation_target")
-            reasons.append("compensation target is not in the server-owned allowlist")
+        if ambiguous_non_idempotent_step:
+            risk_flags.append("ambiguous_non_idempotent_step")
+            reasons.append(
+                "a non-idempotent step failed without a durable commit checkpoint"
+            )
             next_actions.append(
-                "Register an approved compensation workflow and request human review."
+                "Reconcile the non-idempotent step before any replay."
             )
             policy_checks.append(
                 PolicyCheck(
-                    name="compensation_target",
+                    name="non_idempotent_step",
                     status=PolicyStatus.failed,
-                    message="Caller-supplied compensation targets are not executable by policy.",
+                    message="Ambiguous non-idempotent execution prohibits automatic replay.",
+                )
+            )
+
+        if compensation_candidate:
+            risk_flags.append("caller_supplied_compensation_ignored")
+            reasons.append(
+                "caller-supplied compensation metadata is not execution authority"
+            )
+            next_actions.append(
+                "Use a server-owned saga registry and durable approval record for compensation."
+            )
+            policy_checks.append(
+                PolicyCheck(
+                    name="compensation",
+                    status=PolicyStatus.failed,
+                    message="Generic caller-supplied compensation is disabled by policy.",
                 )
             )
 
@@ -222,25 +253,6 @@ class DLQTriageAgent:
                         message=f"Dependency {dependency_health.name} is not ready for replay.",
                     )
                 )
-            elif dependency_health.status in {
-                DependencyStatus.degraded,
-                DependencyStatus.unknown,
-            } or dependency_health.circuit_state in {
-                CircuitState.half_open,
-                CircuitState.unknown,
-            }:
-                risk_flags.append("dependency_degraded")
-                if dependency_health.status == DependencyStatus.unknown:
-                    risk_flags.append("dependency_status_unknown")
-                if dependency_health.circuit_state == CircuitState.unknown:
-                    risk_flags.append("dependency_circuit_unknown")
-                policy_checks.append(
-                    PolicyCheck(
-                        name="dependency_health",
-                        status=PolicyStatus.warning,
-                        message=f"Dependency {dependency_health.name} is degraded, half-open, or unknown.",
-                    )
-                )
             else:
                 policy_checks.append(
                     PolicyCheck(
@@ -258,6 +270,19 @@ class DLQTriageAgent:
                     status=PolicyStatus.failed,
                     message="Side-effecting operation has no caller-provided idempotency key.",
                 )
+            )
+
+        if unknown_operation_in_deployed_mode:
+            risk_flags.append("unknown_operation_type")
+            policy_checks.append(
+                PolicyCheck(
+                    name="operation_type",
+                    status=PolicyStatus.failed,
+                    message="Deployed environments require an explicit operation type before replay.",
+                )
+            )
+            next_actions.append(
+                "Classify the operation as read or side-effecting before replay."
             )
         elif request.idempotency_key:
             policy_checks.append(
@@ -466,29 +491,22 @@ class DLQTriageAgent:
                 "Provide an idempotency key or reconcile side effects before replay."
             )
 
-        if compensation_candidate and compensation_target is None:
+        if safe_to_retry and unknown_operation_in_deployed_mode:
             decision = Decision.escalate
             safe_to_retry = False
             action_confidence = min(action_confidence, 0.62)
+            reasons.append("deployed replay requires an explicit operation type")
 
-        if (
-            compensation_target
-            and partial_side_effects
-            and request.idempotency_key
-            and classification.error_type != ErrorType.silent_corruption
+        if safe_to_retry and (
+            partial_side_effects
+            or ambiguous_non_idempotent_step
+            or compensation_candidate
         ):
-            decision = Decision.compensate
-            action_confidence = max(action_confidence, 0.7)
-            reasons.append("compensation is available for partial side effects")
-            next_actions.append(
-                "Run compensation before replaying or closing the incident."
-            )
-            policy_checks.append(
-                PolicyCheck(
-                    name="compensation",
-                    status=PolicyStatus.passed,
-                    message="A compensating action is available for rollback.",
-                )
+            decision = Decision.escalate
+            safe_to_retry = False
+            action_confidence = min(action_confidence, 0.62)
+            reasons.append(
+                "automatic replay is forbidden until the incident is durably reconciled"
             )
 
         if safe_to_retry and dependency_blocks_retry:
@@ -507,7 +525,7 @@ class DLQTriageAgent:
             else:
                 next_actions.append("Defer replay until dependency health improves.")
 
-        if decision in {Decision.escalate, Decision.compensate}:
+        if decision == Decision.escalate:
             safe_to_retry = False
             retry_after = None
             jitter_seconds = 0
@@ -533,7 +551,6 @@ class DLQTriageAgent:
             retry_after=retry_after,
             transformation=transformation,
             root_cause=root_cause,
-            compensation_target=compensation_target,
             dependency_health=dependency_health,
             dependency_retry_after=dependency_retry_after,
         )
@@ -629,9 +646,11 @@ class DLQTriageAgent:
                 signals=signals,
             )
 
-        transient_hits = _keyword_hits(text, TRANSIENT_SIGNALS)
+        transient_hits = _unnegated_keyword_hits(text, TRANSIENT_SIGNALS)
         retryable_status = re.search(
-            rf"\b({'|'.join(sorted(RETRYABLE_HTTP_STATUSES))})\b", text
+            rf"\b(?:http(?:/\d(?:\.\d)?)?\s+|status\s*[=:]?\s*)"
+            rf"({'|'.join(sorted(RETRYABLE_HTTP_STATUSES))})\b",
+            text,
         )
         retryable_trace = any(
             _is_retryable_trace_failure(call) for call in trace_failures
@@ -662,21 +681,13 @@ class DLQTriageAgent:
         )
 
     def _combined_text(self, request: TriageRequest) -> str:
-        parts = [
-            request.tool_name or "",
-            request.error_message,
-            " ".join(f"{key}:{value}" for key, value in request.headers.items()),
-        ]
+        parts = [request.tool_name or "", request.error_message]
         for call in request.tool_trace:
             parts.extend([call.tool_name or "", call.status, call.error or ""])
         return " ".join(parts).lower()
 
     def _retry_after_seconds(self, request: TriageRequest) -> int:
-        header_value = None
-        for key, value in request.headers.items():
-            if key.lower() == "retry-after":
-                header_value = value
-                break
+        header_value = request.headers.get("retry-after")
 
         parsed = _parse_retry_after(header_value, self.settings.max_backoff_seconds)
         if parsed is not None:
@@ -691,27 +702,29 @@ class DLQTriageAgent:
         for pattern in patterns:
             match = re.search(pattern, text)
             if match:
-                return _clamp_seconds(
-                    int(match.group(1)), self.settings.max_backoff_seconds
+                seconds = _parse_bounded_seconds(
+                    match.group(1), self.settings.max_backoff_seconds
                 )
+                if seconds is not None:
+                    return seconds
 
         exponential = self.settings.default_backoff_seconds * (
-            2 ** min(request.retry_count, 5)
+            2 ** min(request.retry_count, self.settings.max_retries)
         )
         return _clamp_seconds(exponential, self.settings.max_backoff_seconds)
 
     def _retry_schedule(
-        self, request: TriageRequest, request_id: str, payload_fingerprint: str
+        self, request: TriageRequest, payload_fingerprint: str
     ) -> tuple[int, int, BackoffStrategy]:
         explicit_retry_after = self._explicit_retry_after_seconds(request)
         if explicit_retry_after is not None:
             return explicit_retry_after, 0, BackoffStrategy.retry_after
 
         base_delay = self._retry_after_seconds(request)
+        stable_identity = request.request_id or request.trace_id
         seed = "|".join(
             [
-                request_id,
-                request.trace_id or "",
+                stable_identity or secrets.token_urlsafe(16),
                 request.tenant_id or "",
                 request.resource_id or "",
                 request.source or "",
@@ -724,12 +737,12 @@ class DLQTriageAgent:
             seed, base_delay, self.settings.retry_jitter_ratio
         )
         delay = _clamp_seconds(base_delay + jitter, self.settings.max_backoff_seconds)
-        return delay, jitter, BackoffStrategy.exponential_jitter
+        return delay, max(0, delay - base_delay), BackoffStrategy.exponential_jitter
 
     def _explicit_retry_after_seconds(self, request: TriageRequest) -> int | None:
-        for key, value in request.headers.items():
-            if key.lower() == "retry-after":
-                return _parse_retry_after(value, self.settings.max_backoff_seconds)
+        header_value = request.headers.get("retry-after")
+        if header_value is not None:
+            return _parse_retry_after(header_value, self.settings.max_backoff_seconds)
 
         text = request.error_message.lower()
         patterns = (
@@ -739,17 +752,23 @@ class DLQTriageAgent:
         for pattern in patterns:
             match = re.search(pattern, text)
             if match:
-                return _clamp_seconds(
-                    int(match.group(1)), self.settings.max_backoff_seconds
+                seconds = _parse_bounded_seconds(
+                    match.group(1), self.settings.max_backoff_seconds
                 )
+                if seconds is not None:
+                    return seconds
         return None
 
     def _timeout_seconds(self, request: TriageRequest) -> int:
         raw = request.metadata.get("timeout_seconds")
+        if isinstance(raw, bool):
+            return self.settings.default_timeout_seconds
         if isinstance(raw, int):
             return _clamp_seconds(raw, self.settings.max_timeout_seconds)
         if isinstance(raw, str) and raw.isdigit():
-            return _clamp_seconds(int(raw), self.settings.max_timeout_seconds)
+            seconds = _parse_bounded_seconds(raw, self.settings.max_timeout_seconds)
+            if seconds is not None:
+                return seconds
         return self.settings.default_timeout_seconds
 
     def _input_fingerprint(self, request: TriageRequest) -> str:
@@ -775,6 +794,8 @@ class DLQTriageAgent:
                     "tool_name": request.tool_name,
                     "operation_type": request.operation_type.value,
                     "idempotency_key": request.idempotency_key,
+                    "payload": payload_fingerprint,
+                    "expected_schema": request.expected_schema,
                 },
                 key=self._fingerprint_key(),
                 prefix="idem",
@@ -802,6 +823,9 @@ class DLQTriageAgent:
             OperationType.upsert,
             OperationType.side_effect,
         }:
+            return True
+
+        if any(self._call_has_side_effect(call) for call in request.tool_trace):
             return True
 
         text = f"{request.tool_name or ''} {request.error_message}".lower()
@@ -842,14 +866,48 @@ class DLQTriageAgent:
         return False, dependency_health.retry_after_seconds
 
     def _partial_side_effects(self, request: TriageRequest) -> bool:
-        seen_side_effect = False
+        successful_side_effects = {
+            str(call.call_id)
+            for call in request.tool_trace
+            if call.call_id is not None
+            and _is_success_call(call)
+            and self._call_has_side_effect(call)
+        }
+        if not successful_side_effects:
+            return False
+
+        calls_by_id = {
+            str(call.call_id): call
+            for call in request.tool_trace
+            if call.call_id is not None
+        }
         for call in request.tool_trace:
-            if _is_success_call(call) and self._call_has_side_effect(call):
-                seen_side_effect = True
+            if not _is_failed_call(call):
                 continue
-            if seen_side_effect and _is_failed_call(call):
-                return True
-        return False
+            parent_id = (
+                str(call.parent_call_id)
+                if call.parent_call_id is not None
+                else None
+            )
+            while parent_id is not None:
+                if parent_id in successful_side_effects:
+                    return True
+                parent = calls_by_id.get(parent_id)
+                parent_id = (
+                    str(parent.parent_call_id)
+                    if parent is not None and parent.parent_call_id is not None
+                    else None
+                )
+
+        # Unrelated branches cannot establish safe replay either: the plan has no
+        # durable execution ledger that could prove the side effect was independent.
+        return any(_is_failed_call(call) for call in request.tool_trace)
+
+    def _ambiguous_non_idempotent_step(self, request: TriageRequest) -> bool:
+        return any(
+            call.idempotent is False and _is_failed_call(call)
+            for call in request.tool_trace
+        )
 
     def _call_has_side_effect(self, call: ToolCall) -> bool:
         if call.idempotent is False:
@@ -880,16 +938,6 @@ class DLQTriageAgent:
                 return value.strip()
         return None
 
-    def _approved_compensation_target(self, candidate: str | None) -> str | None:
-        if candidate is None:
-            return None
-        allowed = {
-            target.strip().lower(): target.strip()
-            for target in self.settings.allowed_compensation_targets
-            if target.strip()
-        }
-        return allowed.get(candidate.lower())
-
     def _recovery_commands(
         self,
         *,
@@ -899,15 +947,14 @@ class DLQTriageAgent:
         retry_after: int | None,
         transformation: PayloadTransformation,
         root_cause: RootCause | None,
-        compensation_target: str | None,
         dependency_health: DependencyHealth | None,
         dependency_retry_after: int | None,
     ) -> list[RecoveryCommand]:
         if decision == Decision.retry:
             target = (
-                root_cause.tool_name
+                root_cause.tool_name or "current_event"
                 if retry_scope == RetryScope.root_cause_tool and root_cause
-                else request.tool_name
+                else request.tool_name or "current_event"
             )
             return [
                 RecoveryCommand(
@@ -960,25 +1007,6 @@ class DLQTriageAgent:
                 )
             ]
 
-        if decision == Decision.compensate:
-            payload = request.metadata.get("compensation_payload")
-            return [
-                RecoveryCommand(
-                    command="run_compensation",
-                    target=compensation_target,
-                    reason="Workflow has partial side effects and compensation is available.",
-                    requires_approval=True,
-                    requires_durable_idempotency=True,
-                    payload=payload if isinstance(payload, dict) else None,
-                ),
-                RecoveryCommand(
-                    command="open_manual_review",
-                    target=request.tool_name,
-                    reason="Verify compensation result before any replay.",
-                    payload=None,
-                ),
-            ]
-
         return [
             RecoveryCommand(
                 command="open_manual_review",
@@ -1018,6 +1046,20 @@ class DLQTriageAgent:
                 transformed[field_name] = converted
                 changes.append(
                     f"{field_name}:{type(original).__name__}->{type(converted).__name__}"
+                )
+
+        if changes:
+            try:
+                validate_bounded_json(
+                    transformed,
+                    field_name="Transformed payload",
+                    maximum_bytes=524_288,
+                    maximum_depth=8,
+                )
+            except ValueError:
+                return PayloadTransformation(
+                    changed=False,
+                    warnings=[*warnings, "transformed_payload_limits"],
                 )
 
         return PayloadTransformation(
@@ -1065,31 +1107,21 @@ class DLQTriageAgent:
                 )
             return None
 
-        for index, call in enumerate(request.tool_trace):
+        calls_by_id = {
+            str(call.call_id): call for call in request.tool_trace if call.call_id is not None
+        }
+        failed_roots: dict[str, ToolCall] = {}
+        for call in request.tool_trace:
             if not _is_failed_call(call):
                 continue
-            error_text = (call.error or "").lower()
-            is_downstream_victim = any(
-                token in error_text
-                for token in (
-                    "missing_input",
-                    "missing input",
-                    "dependency",
-                    "upstream",
-                )
-            )
-            if is_downstream_victim:
-                upstream = _nearest_upstream_root(request.tool_trace, index)
-                if upstream is not None:
-                    return _root_cause_from_call(
-                        upstream,
-                        extra_evidence=[
-                            f"downstream {call.tool_name or call.call_id or 'call'} reported missing input"
-                        ],
-                    )
-            return _root_cause_from_call(call)
+            root = _failed_root_call(call, calls_by_id)
+            if root is None or root.call_id is None:
+                return None
+            failed_roots[str(root.call_id)] = root
 
-        return None
+        if len(failed_roots) != 1:
+            return None
+        return _root_cause_from_call(next(iter(failed_roots.values())))
 
     def _severity(
         self, error_type: ErrorType, risk_flags: list[str], retry_count: int
@@ -1104,6 +1136,11 @@ class DLQTriageAgent:
             for flag in (
                 "non_idempotent_root_without_idempotency_key",
                 "max_retries_exceeded",
+                "side_effect_without_idempotency_key",
+                "unknown_operation_type",
+                "partial_side_effects_present",
+                "ambiguous_non_idempotent_step",
+                "caller_supplied_compensation_ignored",
             )
         ):
             return Severity.high
@@ -1118,6 +1155,18 @@ class DLQTriageAgent:
 
 def _keyword_hits(text: str, keywords: tuple[str, ...]) -> list[str]:
     return [f"matched:{keyword}" for keyword in keywords if keyword in text]
+
+
+def _unnegated_keyword_hits(text: str, keywords: tuple[str, ...]) -> list[str]:
+    hits: list[str] = []
+    for keyword in keywords:
+        for match in re.finditer(re.escape(keyword), text):
+            prefix = text[max(0, match.start() - 32) : match.start()]
+            if re.search(r"\b(?:no|not|without)\s+(?:an?\s+)?$", prefix):
+                continue
+            hits.append(f"matched:{keyword}")
+            break
+    return hits
 
 
 def _is_failed_call(call: ToolCall) -> bool:
@@ -1141,16 +1190,24 @@ def _is_retryable_trace_failure(call: ToolCall) -> bool:
     )
 
 
-def _nearest_upstream_root(trace: list[ToolCall], failed_index: int) -> ToolCall | None:
-    for previous in reversed(trace[:failed_index]):
-        status = (previous.status or "").lower()
-        if (
-            _is_failed_call(previous)
-            or status not in SUCCESS_STATUSES
-            or previous.output is None
-        ):
-            return previous
-    return None
+def _failed_root_call(
+    call: ToolCall, calls_by_id: dict[str, ToolCall]
+) -> ToolCall | None:
+    current = call
+    visited: set[str] = set()
+
+    while current.parent_call_id is not None:
+        parent_id = str(current.parent_call_id)
+        if parent_id in visited:
+            return None
+        visited.add(parent_id)
+        parent = calls_by_id.get(parent_id)
+        if parent is None:
+            return None
+        if not _is_failed_call(parent):
+            break
+        current = parent
+    return current
 
 
 def _root_cause_from_call(
@@ -1158,7 +1215,7 @@ def _root_cause_from_call(
 ) -> RootCause:
     evidence = [f"first non-success call status={call.status}"]
     if call.error:
-        evidence.append(call.error)
+        evidence.append("tool call error was redacted")
     if extra_evidence:
         evidence.extend(extra_evidence)
     confidence = 0.82 if (call.status or "").lower() in FAILURE_STATUSES else 0.65
@@ -1177,7 +1234,7 @@ def _parse_retry_after(value: str | None, max_backoff_seconds: int) -> int | Non
         return None
     raw = value.strip()
     if raw.isdigit():
-        return _clamp_seconds(int(raw), max_backoff_seconds)
+        return _parse_bounded_seconds(raw, max_backoff_seconds)
     try:
         retry_at = parsedate_to_datetime(raw)
         if retry_at.tzinfo is None:
@@ -1190,6 +1247,16 @@ def _parse_retry_after(value: str | None, max_backoff_seconds: int) -> int | Non
 
 def _clamp_seconds(value: int | float, max_backoff_seconds: int) -> int:
     return max(1, min(max_backoff_seconds, int(value)))
+
+
+def _parse_bounded_seconds(value: str, maximum: int) -> int | None:
+    normalized = value.strip()
+    if not normalized.isdigit() or len(normalized) > 18:
+        return None
+    try:
+        return _clamp_seconds(int(normalized), maximum)
+    except ValueError:
+        return None
 
 
 def _convert_value(value: Any, expected_type: str) -> tuple[Any, bool, str | None]:
@@ -1206,20 +1273,32 @@ def _convert_value(value: Any, expected_type: str) -> tuple[Any, bool, str | Non
         if isinstance(value, float) and value.is_integer():
             return int(value), True, None
         if isinstance(value, str) and re.fullmatch(r"[-+]?\d+", value.strip()):
-            return int(value.strip()), True, None
+            normalized = value.strip()
+            digits = normalized.lstrip("+-")
+            if len(digits) > 18:
+                return value, False, "unsafe_int_conversion"
+            try:
+                return int(normalized), True, None
+            except ValueError:
+                return value, False, "unsafe_int_conversion"
         return value, False, "unsafe_int_conversion"
 
     if expected in {"float", "number"}:
         if isinstance(value, bool):
             return value, False, "bool_is_not_number"
-        if isinstance(value, (int, float)) and math.isfinite(float(value)):
-            return float(value), type(value) is not float, None
+        if isinstance(value, int):
+            if abs(value) > (2**53 - 1):
+                return value, False, "unsafe_float_conversion"
+            return float(value), True, None
+        if isinstance(value, float) and math.isfinite(value):
+            return value, False, None
         if isinstance(value, str):
             try:
-                converted = float(value.strip())
-            except ValueError:
+                decimal_value = Decimal(value.strip())
+                converted = float(decimal_value)
+            except (InvalidOperation, ValueError, OverflowError):
                 return value, False, "unsafe_float_conversion"
-            if math.isfinite(converted):
+            if math.isfinite(converted) and Decimal(str(converted)) == decimal_value:
                 return converted, True, None
         return value, False, "unsafe_float_conversion"
 
@@ -1235,8 +1314,14 @@ def _convert_value(value: Any, expected_type: str) -> tuple[Any, bool, str | Non
 
     if expected in {"dict", "object", "list", "array"} and isinstance(value, str):
         try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
+            parsed = json.loads(value, parse_constant=_reject_json_constant)
+            validate_bounded_json(
+                parsed,
+                field_name="Decoded JSON value",
+                maximum_bytes=524_288,
+                maximum_depth=8,
+            )
+        except (json.JSONDecodeError, ValueError):
             return value, False, f"unsafe_{expected}_conversion"
         if _value_matches_type(parsed, expected):
             return parsed, True, None
@@ -1252,7 +1337,11 @@ def _value_matches_type(value: Any, expected_type: str) -> bool:
     if expected in {"int", "integer"}:
         return isinstance(value, int) and not isinstance(value, bool)
     if expected in {"float", "number"}:
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            return True
+        return isinstance(value, float) and math.isfinite(value)
     if expected in {"bool", "boolean"}:
         return isinstance(value, bool)
     if expected in {"dict", "object"}:
@@ -1260,6 +1349,10 @@ def _value_matches_type(value: Any, expected_type: str) -> bool:
     if expected in {"list", "array"}:
         return isinstance(value, list)
     return False
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Unsupported JSON constant: {value}")
 
 
 def _dedupe(items: list[str]) -> list[str]:

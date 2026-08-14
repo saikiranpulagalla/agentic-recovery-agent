@@ -11,16 +11,19 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Security, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import PlainTextResponse
 from fastapi.exceptions import RequestValidationError
 from fastapi.security import APIKeyHeader
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from dlq_triage.audit import AuditStore, Metrics
 from dlq_triage.agent import DLQTriageAgent
 from dlq_triage.dependencies import (
     DependencyRegistry,
     DependencyRegistryFullError,
+    StaleDependencyHealthError,
     validate_dependency_name,
 )
 from dlq_triage.models import (
@@ -94,9 +97,9 @@ async def cache_limited_body(request: Request) -> bool:
 
     body = bytearray()
     async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > settings.max_request_bytes:
+        if len(chunk) > settings.max_request_bytes - len(body):
             return True
+        body.extend(chunk)
 
     # Starlette will replay this cached value to FastAPI without a second chunk list.
     request._body = bytes(body)  # type: ignore[attr-defined]
@@ -121,6 +124,13 @@ def create_app() -> FastAPI:
 
     @service.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):
+        request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
+        return http_exception_problem(request_id, exc)
+
+    @service.exception_handler(StarletteHTTPException)
+    async def starlette_http_exception_handler(
+        request: Request, exc: StarletteHTTPException
+    ):
         request_id = getattr(request.state, "request_id", str(uuid.uuid4()))
         return http_exception_problem(request_id, exc)
 
@@ -283,7 +293,10 @@ def create_app() -> FastAPI:
         request: TriageRequest,
         _: None = Depends(require_api_key),
     ) -> TriageResponse:
-        return finalize_response(agent.recover(enrich_dependency_health(request)))
+        response = await run_in_threadpool(
+            agent.recover, enrich_dependency_health(request)
+        )
+        return finalize_response(response)
 
     @service.post("/v1/recover/batch", response_model=BatchTriageResponse)
     async def recover_batch(
@@ -292,11 +305,12 @@ def create_app() -> FastAPI:
         _: None = Depends(require_api_key),
     ) -> BatchTriageResponse:
         charge_batch_items(http_request, len(request.items))
+        enriched = [enrich_dependency_health(item) for item in request.items]
+        responses = await run_in_threadpool(
+            lambda: [agent.recover(item) for item in enriched]
+        )
         return BatchTriageResponse(
-            items=[
-                finalize_response(agent.recover(enrich_dependency_health(item)))
-                for item in request.items
-            ]
+            items=[finalize_response(item) for item in responses]
         )
 
     @service.post("/v1/triage", response_model=TriageResponse)
@@ -304,7 +318,10 @@ def create_app() -> FastAPI:
         request: TriageRequest,
         _: None = Depends(require_api_key),
     ) -> TriageResponse:
-        return finalize_response(agent.triage(enrich_dependency_health(request)))
+        response = await run_in_threadpool(
+            agent.triage, enrich_dependency_health(request)
+        )
+        return finalize_response(response)
 
     @service.post("/v1/triage/batch", response_model=BatchTriageResponse)
     async def triage_batch(
@@ -313,11 +330,12 @@ def create_app() -> FastAPI:
         _: None = Depends(require_api_key),
     ) -> BatchTriageResponse:
         charge_batch_items(http_request, len(request.items))
+        enriched = [enrich_dependency_health(item) for item in request.items]
+        responses = await run_in_threadpool(
+            lambda: [agent.triage(item) for item in enriched]
+        )
         return BatchTriageResponse(
-            items=[
-                finalize_response(agent.triage(enrich_dependency_health(item)))
-                for item in request.items
-            ]
+            items=[finalize_response(item) for item in responses]
         )
 
     @service.put("/v1/dependencies/{name}", response_model=DependencyHealth)
@@ -340,6 +358,14 @@ def create_app() -> FastAPI:
                     "detail": str(exc),
                 },
             ) from exc
+        except StaleDependencyHealthError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "title": "Stale dependency health update",
+                    "detail": str(exc),
+                },
+            ) from exc
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -351,9 +377,13 @@ def create_app() -> FastAPI:
 
     @service.get("/v1/dependencies", response_model=list[DependencyHealth])
     async def list_dependencies(
+        limit: int = 100,
+        offset: int = 0,
         _: None = Depends(require_api_key),
     ) -> list[DependencyHealth]:
-        return dependency_registry.list()
+        return dependency_registry.list(
+            max(0, min(500, limit)), offset=max(0, min(100_000, offset))
+        )
 
     @service.get("/v1/dependencies/{name}", response_model=DependencyHealth)
     async def get_dependency(
@@ -410,7 +440,11 @@ def finalize_response(response: TriageResponse) -> TriageResponse:
 
 def enrich_dependency_health(request: TriageRequest) -> TriageRequest:
     names = [request.tool_name] if request.tool_name else []
-    names.extend(call.tool_name for call in request.tool_trace if call.tool_name)
+    names.extend(
+        call.tool_name
+        for call in request.tool_trace
+        if call.tool_name and _is_failed_trace_call(call)
+    )
     registered = [
         health
         for name in names
@@ -470,12 +504,12 @@ def require_control_plane_key(
 def is_protected_endpoint(request: Request) -> bool:
     if request.method.upper() == "OPTIONS":
         return False
-    path = request.url.path
+    path = request.scope.get("path", request.url.path)
     return path.startswith("/v1/") or path == "/metrics"
 
 
 def is_control_plane_write(request: Request) -> bool:
-    return request.url.path.startswith(
+    return request.scope.get("path", request.url.path).startswith(
         "/v1/dependencies/"
     ) and request.method.upper() in {"PUT", "DELETE"}
 
@@ -495,6 +529,14 @@ def authorize_api_request(request: Request) -> None:
             )
         check_rate_limit(request, supplied_key, use_api_key_identity=True)
     else:
+        if not settings.allow_unauthenticated_local or not is_local_client(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "title": "Authentication required",
+                    "detail": "Unauthenticated access requires the explicit loopback-only local bypass.",
+                },
+            )
         check_rate_limit(request, None)
     request.state.api_authorized = True
 
@@ -514,11 +556,21 @@ def authorize_control_plane_request(request: Request) -> None:
             )
         check_rate_limit(request, supplied_key, use_api_key_identity=True)
     else:
+        if not settings.allow_unauthenticated_local or not is_local_client(request):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "title": "Authentication required",
+                    "detail": "Unauthenticated access requires the explicit loopback-only local bypass.",
+                },
+            )
         check_rate_limit(request, None)
     request.state.control_plane_authorized = True
 
 
-def http_exception_problem(request_id: str, exc: HTTPException):
+def http_exception_problem(
+    request_id: str, exc: HTTPException | StarletteHTTPException
+):
     title = "HTTP error"
     detail = str(exc.detail)
     extra = None
@@ -542,6 +594,14 @@ def http_exception_problem(request_id: str, exc: HTTPException):
     )
 
 
+def _is_failed_trace_call(call: Any) -> bool:
+    status_value = str(getattr(call, "status", "")).lower()
+    return status_value not in {"success", "succeeded", "ok", "completed", "complete"} and (
+        status_value in {"failed", "failure", "error", "timeout", "timed_out", "exception"}
+        or bool(getattr(call, "error", None))
+    )
+
+
 def check_rate_limit(
     request: Request,
     api_key: str | None,
@@ -551,7 +611,7 @@ def check_rate_limit(
 ) -> None:
     client_host = request_client_host(request)
     identifier_source = (
-        f"api-key:{api_key}"
+        f"api-key:{api_key}|client:{client_host}"
         if use_api_key_identity and api_key
         else f"client:{client_host}"
     )
@@ -602,11 +662,25 @@ def request_client_host(request: Request) -> str:
     if not is_trusted_proxy(peer):
         return peer
     forwarded = request.headers.get("X-Forwarded-For", "")
-    client = forwarded.split(",", 1)[0].strip()
+    hops = [item.strip() for item in forwarded.split(",") if item.strip()]
+    for hop in reversed(hops):
+        try:
+            candidate = str(ip_address(hop))
+        except ValueError:
+            return peer
+        if not is_trusted_proxy(candidate):
+            return candidate
+    return peer
+
+
+def is_local_client(request: Request) -> bool:
+    host = request_client_host(request)
+    if host == "testclient":
+        return True
     try:
-        return str(ip_address(client))
+        return ip_address(host).is_loopback
     except ValueError:
-        return peer
+        return False
 
 
 def is_trusted_proxy(host: str) -> bool:

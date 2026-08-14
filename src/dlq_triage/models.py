@@ -4,9 +4,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
+import json
+import re
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+IDEMPOTENCY_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,255}\Z")
 
 
 class ErrorType(str, Enum):
@@ -22,7 +27,6 @@ class Decision(str, Enum):
     transform_and_retry = "TRANSFORM_AND_RETRY"
     escalate = "ESCALATE"
     skip = "SKIP"
-    compensate = "COMPENSATE"
 
 
 class Severity(str, Enum):
@@ -36,7 +40,6 @@ class RetryScope(str, Enum):
     none = "none"
     same_tool = "same_tool"
     root_cause_tool = "root_cause_tool"
-    full_workflow = "full_workflow"
     manual_review = "manual_review"
 
 
@@ -79,27 +82,70 @@ class CircuitState(str, Enum):
 class ToolCall(BaseModel):
     """One tool invocation in a pipeline trace."""
 
-    model_config = ConfigDict(extra="allow", populate_by_name=True)
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     call_id: str | int | None = None
-    tool_name: str | None = Field(default=None, alias="tool")
-    status: str = "unknown"
-    error: str | None = None
+    parent_call_id: str | int | None = None
+    tool_name: str | None = Field(default=None, alias="tool", max_length=256)
+    status: str = Field(default="unknown", max_length=64)
+    error: str | None = Field(default=None, max_length=20_000)
     idempotent: bool | None = None
     input: dict[str, Any] | None = None
     output: Any | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    metadata: dict[str, Any] = Field(default_factory=dict, max_length=100)
 
     @model_validator(mode="before")
     @classmethod
     def normalize_tool_name(cls, data: Any) -> Any:
-        if isinstance(data, dict) and "tool_name" not in data:
-            for alias in ("tool", "name", "service"):
+        if (
+            isinstance(data, dict)
+            and "tool" not in data
+            and "tool_name" not in data
+        ):
+            for alias in ("name", "service"):
                 if alias in data:
                     data = dict(data)
-                    data["tool_name"] = data[alias]
+                    data["tool"] = data.pop(alias)
                     break
         return data
+
+    @field_validator("call_id", "parent_call_id")
+    @classmethod
+    def bound_call_identifier(cls, value: str | int | None) -> str | int | None:
+        if isinstance(value, bool):
+            raise ValueError("Tool call identifiers must be strings or integers.")
+        if isinstance(value, str) and len(value) > 128:
+            raise ValueError("Tool call identifiers must not exceed 128 characters.")
+        if isinstance(value, str):
+            normalized = value.strip()
+            if not normalized:
+                raise ValueError("Tool call identifiers must not be empty.")
+            return normalized
+        return value
+
+    @field_validator("input", "metadata")
+    @classmethod
+    def bound_trace_objects(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is not None:
+            validate_bounded_json(
+                value,
+                field_name="Tool trace object",
+                maximum_bytes=16_384,
+                maximum_depth=5,
+            )
+        return value
+
+    @field_validator("output")
+    @classmethod
+    def bound_trace_output(cls, value: Any) -> Any:
+        if value is not None:
+            validate_bounded_json(
+                value,
+                field_name="Tool trace output",
+                maximum_bytes=16_384,
+                maximum_depth=5,
+            )
+        return value
 
 
 class TriageRequest(BaseModel):
@@ -131,6 +177,96 @@ class TriageRequest(BaseModel):
         return {
             str(key): str(type_name).strip().lower() for key, type_name in value.items()
         }
+
+    @field_validator("idempotency_key")
+    @classmethod
+    def normalize_idempotency_key(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = value.strip()
+        if not IDEMPOTENCY_KEY_PATTERN.fullmatch(normalized):
+            raise ValueError(
+                "Idempotency keys must be 8-256 ASCII characters using letters, "
+                "numbers, '.', '_', ':', or '-'."
+            )
+        return normalized
+
+    @field_validator("headers")
+    @classmethod
+    def normalize_headers(cls, value: dict[str, str]) -> dict[str, str]:
+        normalized: dict[str, str] = {}
+        for name, header_value in value.items():
+            canonical_name = name.strip().lower()
+            if not canonical_name or len(canonical_name) > 128:
+                raise ValueError("Header names must be between 1 and 128 characters.")
+            if any(ord(character) < 33 or ord(character) > 126 for character in canonical_name):
+                raise ValueError("Header names must use visible ASCII characters.")
+            if canonical_name in normalized:
+                raise ValueError("Duplicate header names are not allowed.")
+            canonical_value = header_value.strip()
+            if len(canonical_value) > 8_192:
+                raise ValueError("Header values must not exceed 8 KiB.")
+            normalized[canonical_name] = canonical_value
+        return normalized
+
+    @field_validator("payload")
+    @classmethod
+    def bound_payload(cls, value: dict[str, Any]) -> dict[str, Any]:
+        validate_bounded_json(
+            value,
+            field_name="Payload",
+            maximum_bytes=524_288,
+            maximum_depth=8,
+        )
+        return value
+
+    @field_validator("metadata")
+    @classmethod
+    def bound_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        validate_bounded_json(
+            value,
+            field_name="Metadata",
+            maximum_bytes=16_384,
+            maximum_depth=5,
+        )
+        return value
+
+    @model_validator(mode="after")
+    def validate_tool_trace_graph(self) -> "TriageRequest":
+        if not self.tool_trace:
+            return self
+
+        calls_by_id: dict[str, ToolCall] = {}
+        for call in self.tool_trace:
+            if call.call_id is None:
+                raise ValueError("Every tool-trace entry must include a call_id.")
+            identifier = str(call.call_id)
+            if identifier in calls_by_id:
+                raise ValueError("Tool-trace call_id values must be unique.")
+            calls_by_id[identifier] = call
+
+        parents: dict[str, str | None] = {}
+        for identifier, call in calls_by_id.items():
+            parent = (
+                str(call.parent_call_id)
+                if call.parent_call_id is not None
+                else None
+            )
+            if parent == identifier:
+                raise ValueError("Tool-trace calls cannot be their own parent.")
+            if parent is not None and parent not in calls_by_id:
+                raise ValueError("Tool-trace parent_call_id must reference an existing call.")
+            parents[identifier] = parent
+
+        for identifier in parents:
+            visited: set[str] = set()
+            current: str | None = identifier
+            while current is not None:
+                if current in visited:
+                    raise ValueError("Tool-trace parent relationships must be acyclic.")
+                visited.add(current)
+                current = parents[current]
+        return self
 
 
 class BatchTriageRequest(BaseModel):
@@ -187,6 +323,17 @@ class DependencyHealth(BaseModel):
     reason: str | None = Field(default=None, max_length=500)
     metadata: dict[str, Any] = Field(default_factory=dict, max_length=100)
 
+    @field_validator("metadata")
+    @classmethod
+    def bound_metadata_size(cls, value: dict[str, Any]) -> dict[str, Any]:
+        validate_bounded_json(
+            value,
+            field_name="Dependency metadata",
+            maximum_bytes=16_384,
+            maximum_depth=5,
+        )
+        return value
+
 
 class PolicyCheck(BaseModel):
     name: str
@@ -234,3 +381,43 @@ class TriageResponse(BaseModel):
 
 class BatchTriageResponse(BaseModel):
     items: list[TriageResponse]
+
+
+def validate_bounded_json(
+    value: Any,
+    *,
+    field_name: str,
+    maximum_bytes: int,
+    maximum_depth: int,
+) -> None:
+    if _json_depth(value) > maximum_depth:
+        raise ValueError(
+            f"{field_name} must not exceed {maximum_depth} nested levels."
+        )
+    try:
+        encoded = json.dumps(
+            value, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{field_name} must be JSON-serializable.") from exc
+    if len(encoded) > maximum_bytes:
+        raise ValueError(f"{field_name} must not exceed {maximum_bytes // 1024} KiB.")
+
+
+def _json_depth(value: Any) -> int:
+    maximum = 0
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    seen_containers: set[int] = set()
+    while stack:
+        item, depth = stack.pop()
+        if not isinstance(item, (dict, list)):
+            continue
+        identifier = id(item)
+        if identifier in seen_containers:
+            raise ValueError("JSON structures must not contain circular references.")
+        seen_containers.add(identifier)
+        child_depth = depth + 1
+        maximum = max(maximum, child_depth)
+        children = item.values() if isinstance(item, dict) else item
+        stack.extend((child, child_depth) for child in children)
+    return maximum

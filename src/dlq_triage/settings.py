@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
-from ipaddress import ip_network
+from ipaddress import ip_address, ip_network
 import math
 import os
 
@@ -70,6 +70,16 @@ def _secret_env(name: str) -> str | None:
     return value if value and value.strip() else None
 
 
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip().strip("[]").lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
 @dataclass(frozen=True)
 class Settings:
     service_name: str
@@ -78,7 +88,6 @@ class Settings:
     api_key: str | None
     control_plane_api_key: str | None
     fingerprint_secret: str | None
-    allowed_compensation_targets: tuple[str, ...]
     allowed_origins: tuple[str, ...]
     max_retries: int
     default_backoff_seconds: int
@@ -99,6 +108,7 @@ class Settings:
     trusted_proxy_cidrs: tuple[str, ...]
     host: str
     port: int
+    allow_unauthenticated_local: bool = False
 
     @property
     def deployed(self) -> bool:
@@ -115,9 +125,6 @@ def get_settings() -> Settings:
         or _secret_env("DLQ_TRIAGE_API_KEY"),
         control_plane_api_key=_secret_env("RECOVERY_AGENT_CONTROL_PLANE_API_KEY"),
         fingerprint_secret=_secret_env("RECOVERY_AGENT_FINGERPRINT_SECRET"),
-        allowed_compensation_targets=_list_env(
-            "RECOVERY_AGENT_ALLOWED_COMPENSATION_TARGETS"
-        ),
         allowed_origins=_list_env("RECOVERY_AGENT_ALLOWED_ORIGINS")
         or _list_env("DLQ_TRIAGE_ALLOWED_ORIGINS"),
         max_retries=_int_env("RECOVERY_AGENT_MAX_RETRIES", 3, minimum=0, maximum=20),
@@ -180,6 +187,9 @@ def get_settings() -> Settings:
         trusted_proxy_cidrs=_list_env("RECOVERY_AGENT_TRUSTED_PROXY_CIDRS"),
         host=os.getenv("RECOVERY_AGENT_HOST", "127.0.0.1"),
         port=_int_env("RECOVERY_AGENT_PORT", 8000, minimum=1, maximum=65535),
+        allow_unauthenticated_local=_bool_env(
+            "RECOVERY_AGENT_ALLOW_UNAUTHENTICATED_LOCAL", False
+        ),
     )
     _validate_settings(configured)
     return configured
@@ -202,6 +212,11 @@ def _validate_settings(settings: Settings) -> None:
             "RECOVERY_AGENT_DEPENDENCY_MAX_TTL_SECONDS."
         )
     if settings.deployed:
+        if settings.allow_unauthenticated_local:
+            raise ValueError(
+                "RECOVERY_AGENT_ALLOW_UNAUTHENTICATED_LOCAL cannot be enabled "
+                "in deployed environments."
+            )
         _require_production_secret("RECOVERY_AGENT_API_KEY", settings.api_key)
         _require_production_secret(
             "RECOVERY_AGENT_CONTROL_PLANE_API_KEY", settings.control_plane_api_key
@@ -226,6 +241,24 @@ def _validate_settings(settings: Settings) -> None:
         if "*" in settings.allowed_origins:
             raise ValueError(
                 "RECOVERY_AGENT_ALLOWED_ORIGINS must list explicit origins in deployed environments."
+            )
+    elif not settings.api_key or not settings.control_plane_api_key:
+        if not settings.allow_unauthenticated_local:
+            raise ValueError(
+                "Set both RECOVERY_AGENT_API_KEY and "
+                "RECOVERY_AGENT_CONTROL_PLANE_API_KEY, or explicitly set "
+                "RECOVERY_AGENT_ALLOW_UNAUTHENTICATED_LOCAL=true for a "
+                "loopback-only local instance."
+            )
+        if not _is_loopback_host(settings.host):
+            raise ValueError(
+                "RECOVERY_AGENT_ALLOW_UNAUTHENTICATED_LOCAL requires a loopback "
+                "RECOVERY_AGENT_HOST."
+            )
+        if settings.trusted_proxy_cidrs:
+            raise ValueError(
+                "RECOVERY_AGENT_ALLOW_UNAUTHENTICATED_LOCAL cannot be used with "
+                "RECOVERY_AGENT_TRUSTED_PROXY_CIDRS."
             )
     for cidr in settings.trusted_proxy_cidrs:
         try:

@@ -17,7 +17,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "httpx>=0.26,<1.0",
-    "pytest>=7.4,<9.0",
+    "pytest>=9.0.3,<10.0",
 ]
 observability = [
     "opentelemetry-instrumentation-fastapi>=0.46b0",
